@@ -136,12 +136,22 @@ def create_model_and_tokenizer(model_type, load_in_4bit=False, max_seq_length=10
     model_config = SUPPORTED_MODELS[model_type]
     
     # <--- MODIFIED: 使用 FastLanguageModel.from_pretrained 加载
+    # 注：对于 4-bit 量化且处于 DDP（accelerate）环境时，
+    # 我们需要把模型加载到当前进程对应的 GPU 上，使用 device_map={'': 'cuda:LOCAL_RANK'}。
+    # 否则 accelerate 在 prepare() 时会报错："You can't train a model that has been loaded in 4-bit... on a different device"
+    local_rank = int(os.environ.get("LOCAL_RANK", -1))
+    if load_in_4bit and local_rank >= 0:
+        device_map = {"": f"cuda:{local_rank}"}
+    else:
+        # 对非量化或非分布式模式使用 None，让后续逻辑管理设备
+        device_map = None
+
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name = model_config["name"],
         max_seq_length = max_seq_length,
         dtype = None, # None 会自动选择 (bf16 or fp16)
         load_in_4bit = load_in_4bit,
-        device_map = "auto",
+        device_map = device_map,
         **model_config["model_kwargs"]
     )
     
@@ -170,23 +180,58 @@ def setup_lora_config(rank=8, model_type="llama2_7b"):
     )
 
 def train_model(model, tokenizer, train_dataset, eval_dataset, args):
-    """训练模型"""
+    """训练模型（支持单卡和多卡DDP训练）"""
+    import os
+    
+    # 检测分布式训练环境（由 accelerate/torchrun 设置）
+    local_rank = int(os.environ.get("LOCAL_RANK", -1))
+    is_distributed = local_rank >= 0
+    
+    # 禁用 accelerate 对量化模型的自动设备准备（与 4-bit/8-bit 量化不兼容）
+    # 这很重要，因为我们已经在上面手动设置了设备
+    os.environ["ACCELERATE_SKIP_MODEL_PREPARE"] = "true"
+    
     # 设置LoRA配置
     lora_config = setup_lora_config(args.lora_rank, args.model_type)
 
+    # 注意：对于 4-bit/8-bit 量化模型，不能使用 .to(device)
+    # bitsandbytes 的量化模型已经被正确放置在设备上
+    # 只在非量化模型时才需要显式设备移动
+    if is_distributed:
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    
+    # 仅对非量化模型进行设备移动
+    if not args.load_in_4bit and next(model.parameters()).device != device:
+        model = model.to(device)
+        logger.info(f"Moved model to {device}")
+    
     # 如果模型是纯量化加载（4-bit），transformers/Unsloth 不允许直接在量化模型上微调
     # 必须先调用 prepare_model_for_kbit_training，然后显式 attach LoRA 适配器。
     if args.load_in_4bit:
         try:
             model = prepare_model_for_kbit_training(model)
-        except Exception:
+        except Exception as e:
             # 如果 prepare_model_for_kbit_training 不可用或失败，则继续尝试 attach LoRA 直接
-            logger.warning("prepare_model_for_kbit_training 失败或不可用，继续尝试 attach LoRA")
+            logger.warning(f"prepare_model_for_kbit_training 失败: {e}，继续尝试 attach LoRA")
         # 显式为量化模型附加 LoRA
         model = get_peft_model(model, lora_config)
     else:
         # 对非量化模型，同样附加 LoRA（保证训练时 adapter 已存在）
         model = get_peft_model(model, lora_config)
+    
+    # 确保 LoRA 适配器参数与 base model 在同一设备
+    # 这对多卡 DDP 尤为重要，防止张量设备混合
+    try:
+        for name, param in model.named_parameters():
+            if param.device != device:
+                param.data = param.data.to(device)
+                if param.grad is not None:
+                    param.grad = param.grad.to(device)
+        logger.info(f"All model parameters ensured to be on {device}")
+    except Exception as e:
+        logger.warning(f"Failed to sync parameters to device {device}: {e}")
     
     # 打印可训练参数 (Unsloth 会自动打印)
     # model.print_trainable_parameters()
@@ -202,9 +247,9 @@ def train_model(model, tokenizer, train_dataset, eval_dataset, args):
         bf16=is_bfloat16_supported(),
         logging_steps=10,
         eval_steps=args.eval_steps if eval_dataset is not None else None,
-    save_steps=args.save_steps,
-    # NOTE: 不显式指定 `optim`，以避免与 transformers/Unsloth 中不同实现的不兼容。
-    # 若要使用 8-bit 优化器，请改为使用 transformers 支持的名称（例如 'adamw_bnb_8bit'）或由 Unsloth/Trainer 管理。
+        save_steps=args.save_steps,
+        # NOTE: 不显式指定 `optim`，以避免与 transformers/Unsloth 中不同实现的不兼容。
+        # 若要使用 8-bit 优化器，请改为使用 transformers 支持的名称（例如 'adamw_bnb_8bit')）或由 Unsloth/Trainer 管理。
         weight_decay=0.01,
         lr_scheduler_type="cosine",
         seed=42,
@@ -214,6 +259,8 @@ def train_model(model, tokenizer, train_dataset, eval_dataset, args):
         eval_strategy="steps" if eval_dataset is not None else "no",
         save_strategy="steps",
         load_best_model_at_end=True if eval_dataset is not None else False,
+        # DDP 模式下，不使用 accelerate 的自动模型准备（与 4-bit 量化不兼容）
+        ddp_find_unused_parameters=False,
     )
     
     # 创建训练器

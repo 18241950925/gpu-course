@@ -6,3 +6,4 @@ deepseek-model/
 hf_cache/
 unsloth_compiled_cache/
 finetune.log
+finetune.pid
