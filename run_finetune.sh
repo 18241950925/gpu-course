@@ -54,12 +54,12 @@ fi
 #     --do_train \
 #     --do_eval
 
-# 微调Qwen模型
-echo "开始微调Qwen模型..."
+# 微调Mistral-7B模型（Unsloth原生支持，最稳定可靠）
+echo "开始微调Mistral-7B模型..."
 python medical_llm_finetune.py \
-    --model_type qwen \
+    --model_type mistral_7b \
     --dataset_path RJUA-QA-V1 \
-    --output_dir outputs/qwen-rjua-qa \
+    --output_dir outputs/mistral-7b-rjua-qa \
     --lora_rank 8 \
     --learning_rate 2e-4 \
     --per_device_train_batch_size 4 \
